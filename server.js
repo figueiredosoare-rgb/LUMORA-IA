@@ -75,7 +75,7 @@ function mapGeminiError(error) {
   if (status === 503 || msg.includes('UNAVAILABLE') || msg.includes('overloaded')) {
     return { status: 503, message: 'Os servidores do Gemini estão temporariamente sobrecarregados. Tente novamente em instantes.' };
   }
-  return { status: 500, message: 'Não foi possível obter resposta do modelo de IA neste momento.' };
+  return { status: 500, message: `Erro ao comunicar com o Gemini: ${msg || 'tente novamente em instantes.'}` };
 }
 
 app.use(express.json({ limit: '1mb' }));
@@ -105,63 +105,80 @@ app.post('/api/chat', rateLimiter, async (req, res) => {
 
   const ai = new GoogleGenAI({ apiKey });
   let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
-  });
 
-  async function tryStreamWithModel(modelName) {
-    return ai.models.generateContentStream({
-      model: modelName,
-      contents,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        temperature: 0.7,
-        maxOutputTokens: 2048
-      }
-    });
-  }
-
-  let activeModel = PRIMARY_MODEL;
-  let stream;
-
-  try {
-    stream = await tryStreamWithModel(PRIMARY_MODEL);
-  } catch (primaryError) {
-    const mapped = mapGeminiError(primaryError);
-    if ((mapped.status === 503 || mapped.status === 429 || mapped.status === 404) && FALLBACK_MODEL !== PRIMARY_MODEL) {
-      try {
-        activeModel = FALLBACK_MODEL;
-        stream = await tryStreamWithModel(FALLBACK_MODEL);
-      } catch (fallbackError) {
-        const errInfo = mapGeminiError(fallbackError);
-        return res.status(errInfo.status).json({ error: errInfo.message });
-      }
-    } else {
-      return res.status(mapped.status).json({ error: mapped.message });
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
     }
-  }
+  });
 
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
+  res.write(': connected\n\n');
 
-  try {
+  const keepalive = setInterval(() => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(': ping\n\n');
+    }
+  }, 15000);
+
+  async function streamModel(modelName) {
+    const stream = await ai.models.generateContentStream({
+      model: modelName,
+      contents,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        maxOutputTokens: 2048
+      }
+    });
+
+    let emittedAny = false;
     for await (const chunk of stream) {
       if (clientClosed) break;
       const text = chunk?.text;
       if (text) {
+        emittedAny = true;
         res.write(`data: ${JSON.stringify({ text })}\n\n`);
       }
     }
-    if (!clientClosed) {
-      res.write(`data: ${JSON.stringify({ done: true, model: activeModel })}\n\n`);
-      res.end();
+    return emittedAny;
+  }
+
+  try {
+    let activeModel = PRIMARY_MODEL;
+    let emitted = false;
+
+    try {
+      emitted = await streamModel(PRIMARY_MODEL);
+    } catch (primaryErr) {
+      console.error('[LUMORA] Erro no modelo principal:', primaryErr?.message || primaryErr);
+      if (!clientClosed && FALLBACK_MODEL && FALLBACK_MODEL !== PRIMARY_MODEL) {
+        activeModel = FALLBACK_MODEL;
+        emitted = await streamModel(FALLBACK_MODEL);
+      } else {
+        throw primaryErr;
+      }
     }
-  } catch (streamError) {
-    if (!clientClosed) {
-      const errInfo = mapGeminiError(streamError);
+
+    if (!clientClosed && !res.writableEnded) {
+      if (!emitted) {
+        res.write(`data: ${JSON.stringify({ error: 'O modelo não devolveu texto. Tente reformular a pergunta.' })}\n\n`);
+      } else {
+        res.write(`data: ${JSON.stringify({ done: true, model: activeModel })}\n\n`);
+      }
+    }
+  } catch (err) {
+    console.error('[LUMORA] Erro final no chat:', err?.message || err);
+    if (!clientClosed && !res.writableEnded) {
+      const errInfo = mapGeminiError(err);
       res.write(`data: ${JSON.stringify({ error: errInfo.message })}\n\n`);
+    }
+  } finally {
+    clearInterval(keepalive);
+    if (!res.writableEnded) {
       res.end();
     }
   }
